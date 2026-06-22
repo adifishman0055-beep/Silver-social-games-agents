@@ -1,75 +1,121 @@
 #!/usr/bin/env python3
-"""Desktop meeting agent: shows today's meetings and offers to schedule a new one."""
+"""Desktop meeting agent: shows today's meetings (via Microsoft Graph) and offers to schedule a new one."""
 
 import datetime
+import json
 import os
 import sys
 
-from google.auth.transport.requests import Request
-from google.oauth2.credentials import Credentials
-from google_auth_oauthlib.flow import InstalledAppFlow
-from googleapiclient.discovery import build
+import msal
+import requests
 
-SCOPES = ["https://www.googleapis.com/auth/calendar"]
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CREDENTIALS_FILE = os.path.join(BASE_DIR, "credentials.json")
-TOKEN_FILE = os.path.join(BASE_DIR, "token.json")
+CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+TOKEN_CACHE_FILE = os.path.join(BASE_DIR, "token_cache.json")
+SCOPES = ["Calendars.ReadWrite", "User.Read"]
+GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 
 
-def get_calendar_service():
-    creds = None
-    if os.path.exists(TOKEN_FILE):
-        creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-        else:
-            if not os.path.exists(CREDENTIALS_FILE):
-                print(f"Missing {CREDENTIALS_FILE}.")
-                print("See README.md for how to download it from Google Cloud Console.")
-                sys.exit(1)
-            flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_FILE, SCOPES)
-            creds = flow.run_local_server(port=0)
-        with open(TOKEN_FILE, "w") as token:
-            token.write(creds.to_json())
-    return build("calendar", "v3", credentials=creds)
+def load_config():
+    if not os.path.exists(CONFIG_FILE):
+        print(f"Missing {CONFIG_FILE}.")
+        print("See README.md for how to register the Azure app and create this file.")
+        sys.exit(1)
+    with open(CONFIG_FILE) as f:
+        return json.load(f)
+
+
+def get_access_token():
+    config = load_config()
+
+    cache = msal.SerializableTokenCache()
+    if os.path.exists(TOKEN_CACHE_FILE):
+        cache.deserialize(open(TOKEN_CACHE_FILE, "r").read())
+
+    app = msal.PublicClientApplication(
+        client_id=config["client_id"],
+        authority=f"https://login.microsoftonline.com/{config['tenant_id']}",
+        token_cache=cache,
+    )
+
+    accounts = app.get_accounts()
+    result = None
+    if accounts:
+        result = app.acquire_token_silent(SCOPES, account=accounts[0])
+
+    if not result:
+        result = app.acquire_token_interactive(scopes=SCOPES)
+
+    if cache.has_state_changed:
+        with open(TOKEN_CACHE_FILE, "w") as f:
+            f.write(cache.serialize())
+
+    if "access_token" not in result:
+        print("Sign-in failed:", result.get("error_description", result))
+        sys.exit(1)
+
+    return result["access_token"]
+
+
+def graph_get(token, path, params=None):
+    resp = requests.get(
+        f"{GRAPH_BASE}{path}",
+        headers={"Authorization": f"Bearer {token}"},
+        params=params or {},
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def graph_post(token, path, body):
+    resp = requests.post(
+        f"{GRAPH_BASE}{path}",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        json=body,
+    )
+    resp.raise_for_status()
+    return resp.json()
 
 
 def format_time(iso_str):
-    dt = datetime.datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
-    return dt.astimezone().strftime("%I:%M %p").lstrip("0")
+    dt = datetime.datetime.fromisoformat(iso_str)
+    return dt.strftime("%I:%M %p").lstrip("0")
 
 
-def show_todays_meetings(service):
-    now = datetime.datetime.now(datetime.timezone.utc)
-    start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    end_of_day = start_of_day + datetime.timedelta(days=1)
+def show_todays_meetings(token):
+    local_tz = datetime.datetime.now().astimezone().tzinfo
+    today = datetime.date.today()
+    start = datetime.datetime.combine(today, datetime.time.min, tzinfo=local_tz)
+    end = start + datetime.timedelta(days=1)
 
-    events_result = service.events().list(
-        calendarId="primary",
-        timeMin=start_of_day.isoformat(),
-        timeMax=end_of_day.isoformat(),
-        singleEvents=True,
-        orderBy="startTime",
-    ).execute()
-    events = events_result.get("items", [])
+    data = graph_get(
+        token,
+        "/me/calendarView",
+        params={
+            "startDateTime": start.isoformat(),
+            "endDateTime": end.isoformat(),
+            "$orderby": "start/dateTime",
+        },
+    )
+    events = data.get("value", [])
 
-    print(f"\n📅 Today's meetings ({datetime.date.today().strftime('%A, %B %d')}):\n")
+    print(f"\n📅 Today's meetings ({today.strftime('%A, %B %d')}):\n")
     if not events:
         print("  You have no meetings today.\n")
         return
 
     for event in events:
-        start = event["start"].get("dateTime", event["start"].get("date"))
-        title = event.get("summary", "(no title)")
-        if "T" in start:
-            print(f"  {format_time(start)}  -  {title}")
-        else:
+        title = event.get("subject", "(no title)")
+        start_str = event["start"]["dateTime"]
+        is_all_day = event.get("isAllDay", False)
+        if is_all_day:
             print(f"  All day   -  {title}")
+        else:
+            print(f"  {format_time(start_str)}  -  {title}")
     print()
 
 
-def prompt_new_meeting(service):
+def prompt_new_meeting(token):
     answer = input("Would you like to schedule a meeting? (y/n): ").strip().lower()
     if answer not in ("y", "yes"):
         print("Okay, no meeting scheduled. See you next time!")
@@ -84,29 +130,29 @@ def prompt_new_meeting(service):
     date_str = date_str or datetime.date.today().isoformat()
     duration = int(duration_str) if duration_str else 30
 
+    local_tz_name = datetime.datetime.now().astimezone().tzname()
     start_dt = datetime.datetime.fromisoformat(f"{date_str}T{time_str}:00")
     end_dt = start_dt + datetime.timedelta(minutes=duration)
 
     event = {
-        "summary": title,
-        "start": {"dateTime": start_dt.isoformat(), "timeZone": "local"},
-        "end": {"dateTime": end_dt.isoformat(), "timeZone": "local"},
+        "subject": title,
+        "start": {"dateTime": start_dt.isoformat(), "timeZone": local_tz_name},
+        "end": {"dateTime": end_dt.isoformat(), "timeZone": local_tz_name},
     }
     if attendees_str:
-        event["attendees"] = [{"email": e.strip()} for e in attendees_str.split(",")]
+        event["attendees"] = [
+            {"emailAddress": {"address": e.strip()}, "type": "required"}
+            for e in attendees_str.split(",")
+        ]
 
-    local_tz = datetime.datetime.now().astimezone().tzinfo
-    event["start"]["timeZone"] = str(local_tz)
-    event["end"]["timeZone"] = str(local_tz)
-
-    created = service.events().insert(calendarId="primary", body=event).execute()
-    print(f"\n✅ Meeting scheduled: {created.get('htmlLink')}\n")
+    created = graph_post(token, "/me/events", event)
+    print(f"\n✅ Meeting scheduled: {created.get('webLink')}\n")
 
 
 def main():
-    service = get_calendar_service()
-    show_todays_meetings(service)
-    prompt_new_meeting(service)
+    token = get_access_token()
+    show_todays_meetings(token)
+    prompt_new_meeting(token)
 
 
 if __name__ == "__main__":

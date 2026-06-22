@@ -1,8 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Meeting Agent
-Comment=Shows today's meetings and lets you schedule a new one
-Exec=bash -c "cd $HOME/Silver-social-games-agents && ./run_meeting_agent.sh; exec bash"
-Icon=x-office-calendar
-Terminal=true
-Categories=Utility;
