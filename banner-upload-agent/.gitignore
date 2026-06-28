@@ -1,0 +1,25 @@
+node_modules/
+.next/
+out/
+dist/
+*.log
+*.tsbuildinfo
+
+# secrets
+.env
+.env.local
+
+# runtime data (never commit working copies, logs, or scan inputs)
+working_copies/*
+!working_copies/.gitkeep
+logs/*
+!logs/.gitkeep
+uploads_input/*
+!uploads_input/.gitkeep
+
+# sqlite
+*.sqlite
+*.sqlite3
+*.db
+
+.DS_Store
